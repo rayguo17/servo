@@ -181,7 +181,9 @@ ohos-deviceinfo = "0.1.0"
 ohos-deviceinfo-sys = "0.1.7"
 ohos-ime = "0.4.2"
 ohos-ime-sys = "0.2.4"
-ohos-media-sys = "0.1.1"
+# OHOS media abstraction crate, pinned to the `initial` branch of
+# openharmony-rs/ohos-media. TODO: switch to a crates.io version once published.
+ohos-media = { git = "https://github.com/openharmony-rs/ohos-media", rev = "8a30033d0a14aaff0dcf496411050778a2c52da1" }
 ohos-pasteboard = "0.1.0"
 ohos-sys-opaque-types = "0.1.7"
 ohos-vsync = "0.1.3"
@@ -303,7 +305,6 @@ x448 = { version = "=0.14.0-pre.12", features = ["static_secrets"] }
 xcomponent-sys = "0.4.0"
 xml = "1.1"
 xml5ever = "0.40"
-yuv = { version = "0.8.14", features = ["rayon"] }
 zbus = "5.19"
 zeroize = "1.8"
 

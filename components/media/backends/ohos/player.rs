@@ -2,51 +2,37 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+//! Adapter between the `ohos-media` crate's player API and servo-media's
+//! `Player` trait. All OpenHarmony-specific logic (AVPlayer state machine,
+//! data source, decoded frame access and conversion) lives in the
+//! `ohos-media` crate; this module only maps events and uploads converted
+//! frames to the renderer.
+
 use std::cell::Cell;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time;
 
-use crossbeam_channel::Sender;
 use log::{debug, error, warn};
 use malloc_size_of_derive::MallocSizeOf;
-use ohos_media_sys::avformat::{
-    OH_AVFormat, OH_AVFormat_GetFloatValue, OH_AVFormat_GetIntValue, OH_AVFormat_GetLongValue,
-};
-use ohos_media_sys::avplayer_base::{
-    AVPlayerOnInfoType, AVPlayerState, OH_PLAYER_BUFFERING_TYPE, OH_PLAYER_BUFFERING_VALUE,
-    OH_PLAYER_CURRENT_POSITION, OH_PLAYER_DURATION, OH_PLAYER_IS_LIVE_STREAM,
-    OH_PLAYER_SEEK_POSITION, OH_PLAYER_STATE, OH_PLAYER_STATE_CHANGE_REASON,
-    OH_PLAYER_VIDEO_HEIGHT, OH_PLAYER_VIDEO_WIDTH, OH_PLAYER_VOLUME,
+use ohos_media::{
+    AvPlayer, FrameData, InfoEvent, PixelFormat, PlaybackError, PlayerState as OhosPlayerState,
+    Source,
 };
 use servo_base::generic_channel::{GenericCallback, GenericReceiver, channel};
 use servo_media::{BackendMsg, ClientContextId, MediaInstance, MediaInstanceError};
 use servo_media_player::metadata::Metadata;
 use servo_media_player::video::{self, Buffer, VideoFrame, VideoFrameData};
-use servo_media_player::{PlaybackState, Player, PlayerEvent, SeekLock, SeekLockMsg};
-use yuv::yuv_nv12_to_bgra;
+use servo_media_player::{PlaybackState, Player, PlayerError, PlayerEvent, SeekLock, SeekLockMsg};
 
-use crate::ohos_media::avplayer::OhosPlayer as OhosPlayerInner;
-#[cfg(not(sdk_api_21))]
-use crate::ohos_media::dummy_source::MediaSourceWrapper;
-#[cfg(sdk_api_21)]
-use crate::ohos_media::source::MediaSourceWrapper;
+use crate::staging::StagingSource;
 
-// Height of decoded video frame from AVPlayer is padded to multiples of this value by the codec.
-// https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/video-decoding
-const FRAME_HEIGHT_MULTIPLE: i32 = 32;
-
-/// This is used to fill the gap between internal AVPlayer state and Player State exposed to Media Element.
+/// Bridges the gap between the crate's player state and the playback state
+/// exposed to the media element.
 #[derive(MallocSizeOf)]
 pub struct StateManager {
-    pub internal_state: InternalState,
-    pub player_state: PlayerState,
-}
-
-#[derive(MallocSizeOf)]
-pub struct InternalState {
     #[ignore_malloc_size_of = "External type"]
-    pub state: AVPlayerState,
+    pub internal_state: OhosPlayerState,
+    pub player_state: PlayerState,
 }
 
 #[derive(MallocSizeOf)]
@@ -57,9 +43,7 @@ pub struct PlayerState {
 impl StateManager {
     pub fn new() -> Self {
         StateManager {
-            internal_state: InternalState {
-                state: AVPlayerState::AV_IDLE,
-            },
+            internal_state: OhosPlayerState::Idle,
             player_state: PlayerState { paused: true },
         }
     }
@@ -69,28 +53,23 @@ impl StateManager {
 pub struct OhosAvPlayer {
     id: usize,
     context_id: ClientContextId,
-    #[conditional_malloc_size_of]
-    player_inner: Arc<Mutex<OhosPlayerInner>>,
+    #[ignore_malloc_size_of = "External type"]
+    player: Option<AvPlayer>,
     #[conditional_malloc_size_of]
     event_sender: Arc<Mutex<GenericCallback<servo_media::player::PlayerEvent>>>,
-    #[conditional_malloc_size_of]
-    video_sink: Option<Arc<Mutex<VideoSink>>>,
     #[conditional_malloc_size_of]
     backend_chan: Arc<Mutex<mpsc::Sender<BackendMsg>>>,
     #[ignore_malloc_size_of = "Metadata does not implement copy which is needed for conditional"]
     last_metadata: Arc<Mutex<Cell<Metadata>>>,
     #[conditional_malloc_size_of]
     state_manager: Arc<Mutex<StateManager>>,
+    #[ignore_malloc_size_of = "External type"]
+    staging: Arc<StagingSource>,
+    // Whether the custom source has been attached. Done once, at the first
+    // `set_input_size` (when the total size is known). The player lives behind
+    // an external mutex, so a plain `Cell` needs no inner lock.
+    source_attached: Cell<bool>,
 }
-
-// Procedure for setting up AVPlayer, state change condition:
-// 1. Create AVPlayer
-// 2. Setup AVPlayer InfoCallback (this should be the first step, so that we can listen to state change)
-// 3. Setup AVPlayer Media source.
-// 4. wait for AVplayer into Initialized State, setup VideoSurface.
-// 5. AVPlayer Prepare()
-// 6. wait for ready for prepare, in the meantime, avplayer will try to read data from media source.
-// 7. player ready to play.
 
 impl OhosAvPlayer {
     pub fn new(
@@ -102,253 +81,93 @@ impl OhosAvPlayer {
         >,
         backend_chan: Arc<Mutex<mpsc::Sender<BackendMsg>>>,
     ) -> OhosAvPlayer {
-        let player_inner = Arc::new(Mutex::new(OhosPlayerInner::new()));
         let event_sender = Arc::new(Mutex::new(sender));
-        let video_sink = video_renderer.clone().map(|v| {
-            Arc::new(Mutex::new(VideoSink::new(
-                v,
-                player_inner.clone(),
+        let last_metadata = Arc::new(Mutex::new(Cell::new(Metadata {
+            duration: None,
+            width: 0,
+            height: 0,
+            format: String::new(),
+            is_seekable: false,
+            is_live: false,
+            video_tracks: vec![],
+            audio_tracks: vec![],
+            title: None,
+        })));
+        let state_manager = Arc::new(Mutex::new(StateManager::new()));
+
+        let builder = AvPlayer::builder()
+            .on_info(info_callback(
                 event_sender.clone(),
-            )))
-        });
+                last_metadata.clone(),
+                state_manager.clone(),
+            ))
+            .on_error(error_callback(event_sender.clone()));
+
+        // Video output is a construction-time choice in the crate's
+        // type-state builder: CPU readback here. The GL texture mode will be
+        // an alternative branch, selected by pref + GL context availability.
+        // Both arms consume the builder; the mode is locked in at `build`.
+        let player = if let Some(renderer) = video_renderer {
+            builder
+                .video_cpu(
+                    PixelFormat::Bgra,
+                    frame_callback(renderer, event_sender.clone()),
+                )
+                .build()
+        } else {
+            builder.build()
+        };
+        let player = match player {
+            Ok(player) => Some(player),
+            Err(err) => {
+                error!("Failed to create OHOS AVPlayer: {}", err);
+                let _ = event_sender
+                    .lock()
+                    .unwrap()
+                    .send(PlayerEvent::Error(err.to_string()));
+                None
+            },
+        };
+
+        let staging = Arc::new(StagingSource::new());
+
         OhosAvPlayer {
             id,
             context_id,
-            player_inner,
+            player,
             event_sender,
-            video_sink,
             backend_chan,
-            last_metadata: Arc::new(Mutex::new(Cell::new(Metadata {
-                duration: None,
-                width: 0,
-                height: 0,
-                format: String::new(),
-                is_seekable: false,
-                is_live: false,
-                video_tracks: vec![],
-                audio_tracks: vec![],
-                title: None,
-            }))),
-            state_manager: Arc::new(Mutex::new(StateManager::new())),
+            last_metadata,
+            state_manager,
+            staging,
+            source_attached: Cell::new(false),
         }
     }
 
-    pub fn setup_info_event(&mut self) {
-        let sender_clone = self.event_sender.clone();
-        let player_inner_clone = self.player_inner.clone();
-        let state_manager_clone = self.state_manager.clone();
-        let video_sink_clone = self.video_sink.as_ref().map(|v| v.clone());
-        let metadata_clone = self.last_metadata.clone();
-
-        let event_info_closure =
-            move |info_type: AVPlayerOnInfoType, info_body: *mut OH_AVFormat| {
-                debug!(
-                    "Info Type received!:{:?}, address: {:p}",
-                    info_type, info_body
-                );
-
-                match info_type {
-                    AVPlayerOnInfoType::AV_INFO_TYPE_STATE_CHANGE => {
-                        let mut state_change_reason = -1;
-                        let mut state = -1;
-                        unsafe {
-                            OH_AVFormat_GetIntValue(info_body, OH_PLAYER_STATE, &mut state);
-                            OH_AVFormat_GetIntValue(
-                                info_body,
-                                OH_PLAYER_STATE_CHANGE_REASON,
-                                &mut state_change_reason,
-                            );
-                        }
-                        let av_player_state = AVPlayerState(state as u32);
-                        debug!(
-                            "AV Player State Change: {:?}, state change reason: {}",
-                            av_player_state, state_change_reason
-                        );
-                        state_manager_clone.lock().unwrap().internal_state.state = av_player_state;
-                        match av_player_state {
-                            AVPlayerState::AV_INITIALIZED => {
-                                debug!("Setup Video Sink");
-                                if let Some(ref video_sink_clone) = video_sink_clone {
-                                    video_sink_clone.lock().unwrap().setup(); // TODO: Hide internal state machine
-                                }
-                            },
-                            AVPlayerState::AV_PREPARED => {
-                                let _ = sender_clone
-                                    .lock()
-                                    .unwrap()
-                                    .send(PlayerEvent::StateChanged(PlaybackState::Paused));
-                            },
-                            AVPlayerState::AV_PLAYING => {
-                                let sender_clone_guard = sender_clone.lock().unwrap();
-                                let _ = sender_clone_guard
-                                    .send(PlayerEvent::StateChanged(PlaybackState::Playing));
-                            },
-                            AVPlayerState::AV_PAUSED => {
-                                let _ = sender_clone
-                                    .lock()
-                                    .unwrap()
-                                    .send(PlayerEvent::StateChanged(PlaybackState::Paused));
-                            },
-                            AVPlayerState::AV_STOPPED => {
-                                let _ = sender_clone
-                                    .lock()
-                                    .unwrap()
-                                    .send(PlayerEvent::StateChanged(PlaybackState::Stopped));
-                            },
-                            AVPlayerState::AV_COMPLETED => {
-                                let _ = sender_clone.lock().unwrap().send(PlayerEvent::EndOfStream);
-                            },
-                            _ => {
-                                warn!("Unhandled State: {:?}", av_player_state);
-                            },
-                        }
-                        player_inner_clone
-                            .lock()
-                            .unwrap()
-                            .set_state(av_player_state);
-                    },
-                    AVPlayerOnInfoType::AV_INFO_TYPE_RESOLUTION_CHANGE => {
-                        let mut width = -1;
-                        let mut height = -1;
-                        unsafe {
-                            OH_AVFormat_GetIntValue(info_body, OH_PLAYER_VIDEO_WIDTH, &mut width);
-                            OH_AVFormat_GetIntValue(info_body, OH_PLAYER_VIDEO_HEIGHT, &mut height);
-                        }
-                        // Todo fix the metadata update logic, we should only report metadata once during intialization.
-                        let mut last_metadata = metadata_clone.lock().unwrap();
-                        last_metadata.get_mut().height = height as u32;
-                        last_metadata.get_mut().width = width as u32;
-                        let meta_data_clone_clone = last_metadata.get_mut().clone();
-                        let _ = sender_clone
-                            .lock()
-                            .unwrap()
-                            .send(PlayerEvent::MetadataUpdated(meta_data_clone_clone));
-                        debug!("Resolution get: width: {}, height: {}", width, height);
-                    },
-                    AVPlayerOnInfoType::AV_INFO_TYPE_IS_LIVE_STREAM => {
-                        let mut value = -1;
-                        unsafe {
-                            OH_AVFormat_GetIntValue(
-                                info_body,
-                                OH_PLAYER_IS_LIVE_STREAM,
-                                &mut value,
-                            );
-                        }
-                        let mut last_metadata = metadata_clone.lock().unwrap();
-                        let last_metadata_mut = last_metadata.get_mut();
-                        (last_metadata_mut.is_live, last_metadata_mut.is_seekable) = match value {
-                            1 => (true, false),
-                            _ => (false, true),
-                        };
-                        debug!("AVPlayer is live stream: {}. which is not supported", value);
-                    },
-                    AVPlayerOnInfoType::AV_INFO_TYPE_DURATION_UPDATE => {
-                        let mut duration: i64 = -1;
-                        unsafe {
-                            OH_AVFormat_GetLongValue(info_body, OH_PLAYER_DURATION, &mut duration);
-                        }
-                        let duration = time::Duration::from_millis(duration as u64);
-                        metadata_clone.lock().unwrap().get_mut().duration = Some(duration);
-                        let mut last_metadata = metadata_clone.lock().unwrap();
-                        last_metadata.get_mut().duration = Some(duration);
-                        let metadata_clone_clone = last_metadata.get_mut().clone();
-                        let _ = sender_clone
-                            .lock()
-                            .unwrap()
-                            .send(PlayerEvent::MetadataUpdated(metadata_clone_clone));
-                        debug!("DURATION UPDATE: {:?}", duration);
-                    },
-                    AVPlayerOnInfoType::AV_INFO_TYPE_BUFFERING_UPDATE => {
-                        let mut buffer_type = -1;
-                        let mut buffer_value = -1;
-                        unsafe {
-                            OH_AVFormat_GetIntValue(
-                                info_body,
-                                OH_PLAYER_BUFFERING_TYPE,
-                                &mut buffer_type,
-                            );
-                            OH_AVFormat_GetIntValue(
-                                info_body,
-                                OH_PLAYER_BUFFERING_VALUE,
-                                &mut buffer_value,
-                            );
-                        }
-                        debug!("Buffering update: {}, value: {}", buffer_type, buffer_value);
-                    },
-                    AVPlayerOnInfoType::AV_INFO_TYPE_VOLUME_CHANGE => {
-                        let mut volume = 0.0;
-                        unsafe {
-                            OH_AVFormat_GetFloatValue(info_body, OH_PLAYER_VOLUME, &mut volume);
-                        }
-                        debug!("Player Volume Change: {}", volume);
-                    },
-                    AVPlayerOnInfoType::AV_INFO_TYPE_POSITION_UPDATE => {
-                        let mut position = -1;
-                        unsafe {
-                            OH_AVFormat_GetIntValue(
-                                info_body,
-                                OH_PLAYER_CURRENT_POSITION,
-                                &mut position,
-                            );
-                        }
-                        let _ = sender_clone
-                            .lock()
-                            .unwrap()
-                            .send(PlayerEvent::PositionChanged(position as f64 / 1000.0));
-                    },
-                    AVPlayerOnInfoType::AV_INFO_TYPE_SEEKDONE => {
-                        let mut position = -1;
-                        unsafe {
-                            OH_AVFormat_GetIntValue(
-                                info_body,
-                                OH_PLAYER_SEEK_POSITION,
-                                &mut position,
-                            );
-                        }
-                        let _ = sender_clone
-                            .lock()
-                            .unwrap()
-                            .send(PlayerEvent::SeekDone(position as f64 / 1000.0));
-                    },
-                    _ => {
-                        warn!("Unhandled info type: {:?}", info_type);
-                    },
-                }
-            };
-
-        self.player_inner
-            .lock()
-            .unwrap()
-            .connect_info_event_callback(event_info_closure);
-    }
-
-    pub fn setup_data_source(&mut self) {
-        let sender_clone = self.event_sender.clone();
-        let sender_clone_clone = self.event_sender.clone();
+    fn setup_data_source(&self, size: u64) {
+        let Some(player) = &self.player else {
+            return;
+        };
+        let sender = self.event_sender.clone();
         let seek_channel = Arc::new(Mutex::new(SeekChannel::new()));
         let seekdata_send_closure = move |pos: u64| {
-            let _ = sender_clone.lock().unwrap().send(PlayerEvent::SeekData(
+            let _ = sender.lock().unwrap().send(PlayerEvent::SeekData(
                 pos,
                 seek_channel.lock().unwrap().sender(),
             ));
-            let (ret, ack_channel) = seek_channel.lock().unwrap().wait();
+            let (_ret, ack_channel) = seek_channel.lock().unwrap().wait();
             let _ = ack_channel.send(());
             debug!("Seek Initiated! :{}", pos);
-            let _ = sender_clone.lock().unwrap().send(PlayerEvent::NeedData);
-            ret
+            let _ = sender.lock().unwrap().send(PlayerEvent::NeedData);
         };
 
-        let source = MediaSourceWrapper::builder()
-            .set_enough_data(move || {
-                let _ = sender_clone_clone
-                    .lock()
-                    .unwrap()
-                    .send(PlayerEvent::EnoughData);
-            })
-            .set_seek_data(seekdata_send_closure)
-            .build();
-
-        self.player_inner.lock().unwrap().set_source(source);
+        if let Err(err) = player.set_source(Source::Custom {
+            src: self.staging.clone(),
+            size,
+            on_need_data: Some(Box::new(seekdata_send_closure)),
+        }) {
+            warn!("set_source failed: {}", err);
+        }
         // To kickstart the first need data event.
         let _ = self
             .event_sender
@@ -415,37 +234,51 @@ impl MediaInstance for OhosAvPlayer {
     }
 }
 
-// TODO: Connect Error.
 impl Player for OhosAvPlayer {
-    fn play(&self) -> Result<(), servo_media::player::PlayerError> {
+    fn play(&self) -> Result<(), PlayerError> {
         debug!("Start playing ohos player");
         self.state_manager.lock().unwrap().player_state.paused = false;
-        self.player_inner.lock().unwrap().play();
-        Ok(())
-    }
-
-    fn pause(&self) -> Result<(), servo_media::player::PlayerError> {
-        self.state_manager.lock().unwrap().player_state.paused = true;
-        self.player_inner.lock().unwrap().pause();
-        Ok(())
-    }
-
-    fn stop(&self) -> Result<(), servo_media::player::PlayerError> {
-        self.player_inner.lock().unwrap().stop();
-        Ok(())
-    }
-
-    fn seek(&self, time: f64) -> Result<(), servo_media::player::PlayerError> {
-        log::error!("Seeking to {} seconds", time);
-        self.player_inner
-            .lock()
-            .unwrap()
-            .seek((time * 1000.0) as i32);
-        let state_manger_lock = self.state_manager.lock().unwrap();
-        if !state_manger_lock.player_state.paused &&
-            state_manger_lock.internal_state.state == AVPlayerState::AV_COMPLETED
+        if let Some(player) = &self.player
+            && let Err(err) = player.play()
         {
-            self.player_inner.lock().unwrap().play();
+            warn!("play failed: {}", err);
+        }
+        Ok(())
+    }
+
+    fn pause(&self) -> Result<(), PlayerError> {
+        self.state_manager.lock().unwrap().player_state.paused = true;
+        if let Some(player) = &self.player
+            && let Err(err) = player.pause()
+        {
+            warn!("pause failed: {}", err);
+        }
+        Ok(())
+    }
+
+    fn stop(&self) -> Result<(), PlayerError> {
+        if let Some(player) = &self.player
+            && let Err(err) = player.stop()
+        {
+            warn!("stop failed: {}", err);
+        }
+        Ok(())
+    }
+
+    fn seek(&self, time: f64) -> Result<(), PlayerError> {
+        debug!("Seeking to {} seconds", time);
+        let Some(player) = &self.player else {
+            return Ok(());
+        };
+        if let Err(err) = player.seek((time * 1000.0) as i32) {
+            warn!("seek failed: {}", err);
+        }
+        let state_manager_lock = self.state_manager.lock().unwrap();
+        if !state_manager_lock.player_state.paused
+            && state_manager_lock.internal_state == OhosPlayerState::Completed
+            && let Err(err) = player.play()
+        {
+            warn!("play after seek failed: {}", err);
         }
         Ok(())
     }
@@ -460,54 +293,74 @@ impl Player for OhosAvPlayer {
         self.buffered()
     }
 
-    fn set_mute(&self, val: bool) -> Result<(), servo_media::player::PlayerError> {
-        self.player_inner.lock().unwrap().set_mute(val);
+    fn set_mute(&self, val: bool) -> Result<(), PlayerError> {
+        if let Some(player) = &self.player
+            && let Err(err) = player.set_mute(val)
+        {
+            warn!("set_mute failed: {}", err);
+        }
         Ok(())
     }
 
-    fn set_volume(&self, value: f64) -> Result<(), servo_media::player::PlayerError> {
-        self.player_inner.lock().unwrap().set_volume(value);
+    fn set_volume(&self, value: f64) -> Result<(), PlayerError> {
+        if let Some(player) = &self.player
+            && let Err(err) = player.set_volume(value)
+        {
+            warn!("set_volume failed: {}", err);
+        }
         Ok(())
     }
 
-    fn set_input_size(&self, size: u64) -> Result<(), servo_media::player::PlayerError> {
+    fn set_input_size(&self, size: u64) -> Result<(), PlayerError> {
         debug!("SetInputSize: {}", size);
-
-        self.player_inner.lock().unwrap().set_input_size(size);
+        // The total size is known once the (re)fetch for a seek position has
+        // been scheduled; let the staging window resume reads and pushes.
+        self.staging.notify_seek_done();
+        // Attach the custom source the first time the size becomes known; the
+        // native `SetDataSource` requires the size up front. Later calls (seek
+        // re-fetches) only need the staging window resumed above.
+        if !self.source_attached.get() {
+            self.source_attached.set(true);
+            self.setup_data_source(size);
+        }
         Ok(())
     }
 
-    fn set_seekable(&self, seekable: bool) -> Result<(), servo_media::player::PlayerError> {
+    fn set_seekable(&self, seekable: bool) -> Result<(), PlayerError> {
         debug!("SetSeekable: {}", seekable);
-
         Ok(())
     }
 
-    fn set_download_buffering_enabled(
-        &self,
-        enabled: bool,
-    ) -> Result<(), servo_media::player::PlayerError> {
+    fn set_download_buffering_enabled(&self, enabled: bool) -> Result<(), PlayerError> {
         debug!("SetDownloadBufferingEnabled: {}", enabled);
-
         Ok(())
     }
 
-    fn set_playback_rate(
-        &self,
-        playback_rate: f64,
-    ) -> Result<(), servo_media::player::PlayerError> {
-        self.player_inner.lock().unwrap().set_rate(playback_rate);
+    fn set_playback_rate(&self, playback_rate: f64) -> Result<(), PlayerError> {
+        if let Some(player) = &self.player
+            && let Err(err) = player.set_playback_rate(playback_rate)
+        {
+            warn!("set_playback_rate failed: {}", err);
+        }
         Ok(())
     }
 
-    fn push_data(&self, data: Vec<u8>) -> Result<(), servo_media::player::PlayerError> {
-        self.player_inner.lock().unwrap().push_data(data);
+    fn push_data(&self, data: Vec<u8>) -> Result<(), PlayerError> {
+        // The staging window is full: tell the network stack to stop pushing
+        // until the player drains it and requests more.
+        if !self.staging.push(data) {
+            let _ = self
+                .event_sender
+                .lock()
+                .unwrap()
+                .send(PlayerEvent::EnoughData);
+        }
         Ok(())
     }
 
-    fn end_of_stream(&self) -> Result<(), servo_media::player::PlayerError> {
+    fn end_of_stream(&self) -> Result<(), PlayerError> {
         debug!("Player: Current Request End of Stream reached!");
-        self.player_inner.lock().unwrap().end_of_stream();
+        self.staging.end_of_stream();
         Ok(())
     }
 
@@ -519,7 +372,7 @@ impl Player for OhosAvPlayer {
         &self,
         _stream: &servo_media::streams::MediaStreamId,
         _only_stream: bool,
-    ) -> Result<(), servo_media::player::PlayerError> {
+    ) -> Result<(), PlayerError> {
         Ok(())
     }
 
@@ -528,19 +381,11 @@ impl Player for OhosAvPlayer {
         false
     }
 
-    fn set_audio_track(
-        &self,
-        _stream_index: i32,
-        _enabled: bool,
-    ) -> Result<(), servo_media::player::PlayerError> {
+    fn set_audio_track(&self, _stream_index: i32, _enabled: bool) -> Result<(), PlayerError> {
         Ok(())
     }
 
-    fn set_video_track(
-        &self,
-        _stream_index: i32,
-        _enabled: bool,
-    ) -> Result<(), servo_media::player::PlayerError> {
+    fn set_video_track(&self, _stream_index: i32, _enabled: bool) -> Result<(), PlayerError> {
         Ok(())
     }
 
@@ -554,211 +399,171 @@ impl Player for OhosAvPlayer {
     }
 
     fn muted(&self) -> bool {
-        self.player_inner.lock().unwrap().muted()
+        self.player.as_ref().is_some_and(|p| p.muted())
     }
 
     fn volume(&self) -> f64 {
-        self.player_inner.lock().unwrap().volume()
+        self.player.as_ref().map_or(1.0, |p| p.volume())
     }
 
     fn playback_rate(&self) -> f64 {
-        self.player_inner.lock().unwrap().playback_rate()
+        self.player.as_ref().map_or(1.0, |p| p.playback_rate())
     }
 }
 
-/// Used when acquiring the decoded Video Frame,
-/// and upload it to Media Frame Renderer in media element.
-#[derive(MallocSizeOf)]
-struct VideoSink {
-    #[ignore_malloc_size_of = "Cannot be measured for now"]
-    video_render:
-        std::sync::Arc<std::sync::Mutex<dyn servo_media::player::video::VideoFrameRenderer>>,
-    #[conditional_malloc_size_of]
-    player_inner: Arc<Mutex<OhosPlayerInner>>,
-    #[conditional_malloc_size_of]
-    event_sender: Arc<Mutex<GenericCallback<servo_media::player::PlayerEvent>>>,
-    #[ignore_malloc_size_of = "Sender does not implement copy"]
-    thread_send_chan: Cell<Option<Sender<RenderMsg>>>,
-}
-
-pub enum RenderMsg {
-    Terminate,
-    FrameAvailable,
-}
-
-impl VideoSink {
-    pub fn new(
-        video_render: std::sync::Arc<
-            std::sync::Mutex<dyn servo_media::player::video::VideoFrameRenderer>,
-        >,
-        player_inner: Arc<Mutex<OhosPlayerInner>>,
-        event_sender: Arc<Mutex<GenericCallback<servo_media::player::PlayerEvent>>>,
-    ) -> Self {
-        VideoSink {
-            video_render,
-            player_inner,
-            event_sender,
-            thread_send_chan: Cell::new(None),
-        }
-    }
-    // For VideoSink, Need to think of better way to retrieve data.
-    pub fn setup(&self) {
-        let (sender, receiver) = crossbeam_channel::unbounded::<RenderMsg>();
-        let sender_clone = sender.clone();
-        self.thread_send_chan.set(Some(sender));
-        let event_sender_clone = self.event_sender.clone();
-        let player_inner_clone = self.player_inner.clone();
-        let renderer_clone = self.video_render.clone();
-
-        let frame_available_closure = move || {
-            let res = sender_clone.send(RenderMsg::FrameAvailable);
-            if res.is_err() {
-                debug!("Failed to send frame available: {:?}", res.err());
+/// Maps the crate's info events to servo-media player events.
+///
+/// Note: this closure intentionally captures no reference to the player
+/// itself — the crate owns the callback, so capturing a strong reference
+/// here would form a cycle keeping the player alive forever.
+fn info_callback(
+    sender: Arc<Mutex<GenericCallback<PlayerEvent>>>,
+    metadata: Arc<Mutex<Cell<Metadata>>>,
+    state_manager: Arc<Mutex<StateManager>>,
+) -> impl Fn(InfoEvent) + Send + Sync + 'static {
+    move |event| match event {
+        InfoEvent::StateChanged { state, reason } => {
+            debug!(
+                "AV Player State Change: {:?}, state change reason: {:?}",
+                state, reason
+            );
+            state_manager.lock().unwrap().internal_state = state;
+            let playback_state = match state {
+                OhosPlayerState::Prepared | OhosPlayerState::Paused => Some(PlaybackState::Paused),
+                OhosPlayerState::Playing => Some(PlaybackState::Playing),
+                OhosPlayerState::Stopped => Some(PlaybackState::Stopped),
+                _ => None,
+            };
+            if let Some(playback_state) = playback_state {
+                let _ = sender
+                    .lock()
+                    .unwrap()
+                    .send(PlayerEvent::StateChanged(playback_state));
             }
-        };
-        self.player_inner
+            match state {
+                OhosPlayerState::Completed => {
+                    let _ = sender.lock().unwrap().send(PlayerEvent::EndOfStream);
+                },
+                OhosPlayerState::Error => {
+                    // Terminal player error (e.g. unsupported codec). The
+                    // dedicated error callback usually reports the detailed
+                    // message first; this fallback makes sure the client
+                    // always learns about the failure.
+                    let _ = sender.lock().unwrap().send(PlayerEvent::Error(
+                        "AVPlayer entered error state".to_owned(),
+                    ));
+                },
+                _ => {},
+            }
+        },
+        InfoEvent::ResolutionChanged { width, height } => {
+            // TODO: only report metadata once during initialization.
+            let mut last_metadata = metadata.lock().unwrap();
+            last_metadata.get_mut().height = height as u32;
+            last_metadata.get_mut().width = width as u32;
+            let metadata_clone = last_metadata.get_mut().clone();
+            let _ = sender
+                .lock()
+                .unwrap()
+                .send(PlayerEvent::MetadataUpdated(metadata_clone));
+            debug!("Resolution get: width: {}, height: {}", width, height);
+        },
+        InfoEvent::DurationUpdated { duration } => {
+            let mut last_metadata = metadata.lock().unwrap();
+            last_metadata.get_mut().duration = Some(duration);
+            let metadata_clone = last_metadata.get_mut().clone();
+            let _ = sender
+                .lock()
+                .unwrap()
+                .send(PlayerEvent::MetadataUpdated(metadata_clone));
+            debug!("DURATION UPDATE: {:?}", duration);
+        },
+        InfoEvent::LiveStreamDetected(is_live) => {
+            let mut last_metadata = metadata.lock().unwrap();
+            let last_metadata_mut = last_metadata.get_mut();
+            last_metadata_mut.is_live = is_live;
+            last_metadata_mut.is_seekable = !is_live;
+            debug!(
+                "AVPlayer is live stream: {}, which is not supported",
+                is_live
+            );
+        },
+        InfoEvent::PositionUpdated { position } => {
+            let _ = sender
+                .lock()
+                .unwrap()
+                .send(PlayerEvent::PositionChanged(position.as_secs_f64()));
+        },
+        InfoEvent::SeekDone { position } => {
+            let _ = sender
+                .lock()
+                .unwrap()
+                .send(PlayerEvent::SeekDone(position.as_secs_f64()));
+        },
+        InfoEvent::BufferingUpdate { kind, value } => {
+            debug!("Buffering update: {:?}, value: {}", kind, value);
+        },
+        InfoEvent::VolumeChanged(volume) => {
+            debug!("Player Volume Change: {}", volume);
+        },
+    }
+}
+
+fn error_callback(
+    sender: Arc<Mutex<GenericCallback<PlayerEvent>>>,
+) -> impl Fn(PlaybackError) + Send + Sync + 'static {
+    move |err| {
+        error!("{}", err);
+        let _ = sender
             .lock()
             .unwrap()
-            .setup_window_buffer_listener(frame_available_closure);
-
-        std::thread::Builder::new()
-            .name("Media Worker Thread".to_owned())
-            .spawn(move || {
-            loop {
-                let Ok(msg) = receiver.recv() else {
-                    debug!("error receiving message");
-                    break;
-                };
-                match msg {
-                    RenderMsg::Terminate => {
-                        break;
-                    },
-                    RenderMsg::FrameAvailable => {
-                        let frame_info = match player_inner_clone.lock().unwrap().acquire_buffer() {
-                            Some(frame_info) => frame_info,
-                            None => continue,
-                        };
-                        debug!(
-                            "fd: {}, width: {}, height: {}, stride: {}, size: {}, format: {}, virt addr: {:p}",
-                            frame_info.fd,
-                            frame_info.width,
-                            frame_info.height,
-                            frame_info.stride,
-                            frame_info.size,
-                            frame_info.format,
-                            frame_info.vir_addr
-                        );
-
-                        let coded_height = ((frame_info.height + FRAME_HEIGHT_MULTIPLE - 1) / FRAME_HEIGHT_MULTIPLE) * FRAME_HEIGHT_MULTIPLE;
-                        let y_plane_size = (frame_info.stride * coded_height) as usize;
-                        let uv_plane_size = (frame_info.stride * coded_height / 2) as usize;
-                        let total_needed = y_plane_size + uv_plane_size;
-                        if total_needed > frame_info.size as usize || frame_info.vir_addr.is_null() {
-                            error!(
-                                "Buffer too small or null: needed {} bytes (y={}, uv={}), have {} bytes, vir_addr null={}",
-                                total_needed, y_plane_size, uv_plane_size, frame_info.size, frame_info.vir_addr.is_null()
-                            );
-                            player_inner_clone
-                                .lock()
-                                .unwrap()
-                                .release_buffer(frame_info);
-                            continue;
-                        }
-                        let bi_planar_image = yuv::YuvBiPlanarImage {
-                            y_plane: unsafe {
-                                std::slice::from_raw_parts(
-                                    frame_info.vir_addr as *const u8,
-                                    y_plane_size,
-                                )
-                            },
-                            uv_plane: unsafe {
-                                std::slice::from_raw_parts(
-                                    (frame_info.vir_addr as usize + y_plane_size) as *const u8,
-                                    uv_plane_size,
-                                )
-                            },
-                            width: frame_info.width as u32,
-                            height: frame_info.height as u32,
-                            y_stride: frame_info.stride as u32,
-                            uv_stride: frame_info.stride as u32,
-                        };
-                        let mut bgra = vec![0u8; (frame_info.width * frame_info.height * 4) as usize];
-
-                        // Conversion from yuv to bgra8
-                        let Ok(_) = yuv_nv12_to_bgra(
-                            &bi_planar_image,
-                            &mut bgra,
-                            frame_info.width as u32 *4,
-                            yuv::YuvRange::Full,
-                            yuv::YuvStandardMatrix::Bt709,
-                            yuv::YuvConversionMode::Balanced
-                        )else{
-                            error!("Failed to convert YUV to BGRA");
-                            player_inner_clone
-                                .lock()
-                                .unwrap()
-                                .release_buffer(frame_info);
-                            continue;
-                        };
-
-                        let Some(frame) = VideoFrame::new(
-                            frame_info.width,
-                            frame_info.height,
-                            Arc::new(OhosBuffer::new(bgra)),
-                        ) else {
-                            error!("Failed to create VideoFrame");
-                            player_inner_clone
-                                .lock()
-                                .unwrap()
-                                .release_buffer(frame_info);
-                            continue;
-                        };
-                        renderer_clone.lock().expect(
-                            "Failed to acquire video renderer lock"
-                        ).render(frame);
-                        player_inner_clone
-                            .lock()
-                            .unwrap()
-                            .release_buffer(frame_info);
-                        match event_sender_clone
-                            .lock()
-                            .unwrap()
-                            .send(PlayerEvent::VideoFrameUpdated)
-                        {
-                            Ok(()) => {},
-                            Err(e) => {
-                                warn!("Send PlayerEvent::VideoFrameUpdated Error: {}", e);
-                            },
-                        };
-                    },
-                }
-            }
-        })
-        .unwrap();
+            .send(PlayerEvent::Error(err.to_string()));
     }
 }
 
-impl Drop for VideoSink {
-    fn drop(&mut self) {
-        if let Some(sender) = self.thread_send_chan.get_mut() {
-            let _ = sender.send(RenderMsg::Terminate);
+/// The crate's owned-frame callback: the crate converts each decoded frame
+/// to BGRA on its internal worker thread (checking the native pixel format
+/// per frame) and delivers plain owned memory with the native buffer already
+/// released; this callback uploads it to the media element's frame renderer.
+fn frame_callback(
+    video_render: Arc<Mutex<dyn video::VideoFrameRenderer>>,
+    event_sender: Arc<Mutex<GenericCallback<PlayerEvent>>>,
+) -> impl FnMut(FrameData) + Send + Sync + 'static {
+    move |frame| {
+        let Some(video_frame) = VideoFrame::new(
+            frame.width as i32,
+            frame.height as i32,
+            Arc::new(OhosBuffer {
+                data: Arc::new(frame.data),
+            }),
+        ) else {
+            error!("Failed to create VideoFrame");
+            return;
+        };
+        video_render
+            .lock()
+            .expect("Failed to acquire video renderer lock")
+            .render(video_frame);
+        if let Err(err) = event_sender
+            .lock()
+            .unwrap()
+            .send(PlayerEvent::VideoFrameUpdated)
+        {
+            warn!("Send PlayerEvent::VideoFrameUpdated Error: {}", err);
         }
     }
 }
 
 #[derive(MallocSizeOf)]
 struct OhosBuffer {
-    data: Vec<u8>,
-}
-
-impl OhosBuffer {
-    pub fn new(data: Vec<u8>) -> OhosBuffer {
-        OhosBuffer { data }
-    }
+    #[conditional_malloc_size_of]
+    data: Arc<Vec<u8>>,
 }
 
 impl Buffer for OhosBuffer {
     fn to_vec(&self) -> Option<video::VideoFrameData> {
-        Some(VideoFrameData::Raw(Arc::new(self.data.to_owned())))
+        // The crate already delivered owned, packed BGRA — share it instead
+        // of copying it again.
+        Some(VideoFrameData::Raw(self.data.clone()))
     }
 }

@@ -23,10 +23,8 @@ use servo_media_streams::device_monitor::{MediaDeviceInfo, MediaDeviceMonitor};
 use servo_media_streams::{MediaOutput, MediaSocket};
 
 use crate::player::OhosAvPlayer;
-use crate::registry_scanner::OHOS_REGISTRY_SCANNER;
-mod ohos_media;
 mod player;
-mod registry_scanner;
+mod staging;
 
 type MediaInstanceMap = HashMap<ClientContextId, Vec<(usize, Weak<Mutex<dyn MediaInstance>>)>>;
 
@@ -96,9 +94,6 @@ impl BackendInit for OhosBackend {
     }
 }
 
-// https://developer.huawei.com/consumer/en/doc/harmonyos-guides/obtain-supported-codecs
-// https://developer.huawei.com/consumer/en/doc/harmonyos-guides/media-kit-intro-V5#supported-formats-and-protocols
-
 impl Backend for OhosBackend {
     fn create_player(
         &self,
@@ -127,16 +122,13 @@ impl Backend for OhosBackend {
 
         let player_id = self.next_instance_id.fetch_add(1, Ordering::Relaxed);
         debug!("Creating Player in OhosBackend");
-        let mut player = OhosAvPlayer::new(
+        let player = OhosAvPlayer::new(
             player_id,
             *context_id,
             sender,
             video_renderer,
             self.backend_chan.clone(),
         );
-
-        player.setup_info_event();
-        player.setup_data_source();
         Arc::new(Mutex::new(player))
     }
 
@@ -218,7 +210,7 @@ impl Backend for OhosBackend {
                 None => vec![],
             };
 
-            if OHOS_REGISTRY_SCANNER.are_mime_and_codecs_supported(&mime_type, &codecs) {
+            if ohos_media::codecs::supports_mime_and_codecs(&mime_type, &codecs) {
                 if codecs.is_empty() {
                     return SupportsMediaType::Maybe;
                 }

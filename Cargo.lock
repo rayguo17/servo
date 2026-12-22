@@ -6335,6 +6335,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "ohos-avcodeckit"
+version = "0.1.0"
+source = "git+https://github.com/openharmony-rs/ohos-media?rev=8a30033d0a14aaff0dcf496411050778a2c52da1#8a30033d0a14aaff0dcf496411050778a2c52da1"
+
+[[package]]
 name = "ohos-deviceinfo"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6378,12 +6383,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "ohos-media"
+version = "0.1.0"
+source = "git+https://github.com/openharmony-rs/ohos-media?rev=8a30033d0a14aaff0dcf496411050778a2c52da1#8a30033d0a14aaff0dcf496411050778a2c52da1"
+dependencies = [
+ "ohos-avcodeckit",
+ "ohos-mediakit",
+]
+
+[[package]]
+name = "ohos-media-common"
+version = "0.1.0"
+source = "git+https://github.com/openharmony-rs/ohos-media?rev=8a30033d0a14aaff0dcf496411050778a2c52da1#8a30033d0a14aaff0dcf496411050778a2c52da1"
+dependencies = [
+ "libloading 0.9.1",
+ "ohos-media-sys",
+]
+
+[[package]]
 name = "ohos-media-sys"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9679c0e43cbdab8a67180faaffceaa6afdf8d514ce114279a047a4687fa084cf"
 dependencies = [
  "ohos-sys-opaque-types",
+]
+
+[[package]]
+name = "ohos-mediakit"
+version = "0.1.0"
+source = "git+https://github.com/openharmony-rs/ohos-media?rev=8a30033d0a14aaff0dcf496411050778a2c52da1#8a30033d0a14aaff0dcf496411050778a2c52da1"
+dependencies = [
+ "libc",
+ "log",
+ "ohos-media-common",
+ "ohos-media-sys",
+ "ohos-sys-opaque-types",
+ "ohos-window-sys",
+ "yuv",
 ]
 
 [[package]]
@@ -9066,15 +9103,10 @@ dependencies = [
 name = "servo-media-ohos"
 version = "0.9.0"
 dependencies = [
- "crossbeam-channel",
- "libc",
  "log",
  "malloc_size_of_derive",
  "mime",
- "ohos-media-sys",
- "ohos-sys-opaque-types",
- "ohos-window-sys",
- "serde_json",
+ "ohos-media",
  "servo-base",
  "servo-malloc-size-of",
  "servo-media",
@@ -9083,7 +9115,6 @@ dependencies = [
  "servo-media-streams",
  "servo-media-traits",
  "servo-media-webrtc",
- "yuv",
 ]
 
 [[package]]
